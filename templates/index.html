@@ -70,8 +70,10 @@
   button.action:hover:not(:disabled) { background: var(--accent-hover); }
   button.action:disabled { background: #4a4038; color: #8a8177; cursor: not-allowed; }
 
+  .upload-hint { font-size: 12px; color: var(--text-muted); margin: 0 0 10px; }
+
   .doc-status { font-size: 12.5px; margin-bottom: 22px; display: flex; align-items: center; gap: 6px; }
-  .doc-status .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); }
+  .doc-status .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-muted); flex-shrink: 0; }
   .doc-status.ready { color: var(--success); }
   .doc-status.ready .dot { background: var(--success); }
   .doc-status.error { color: var(--error); }
@@ -87,9 +89,8 @@
     padding: 10px 14px; border-radius: 10px 10px 2px 10px; font-size: 14.5px; line-height: 1.5;
   }
 
-  /* Signature: answers are plain text with a left accent rule — a margin
-     annotation, not a chat bubble. Distinguishes assistant text from the
-     boxed user question without adding another background color. */
+  /* Answers are plain text with a left accent rule — a margin annotation,
+     not a chat bubble. */
   .msg.answer {
     width: 100%; border-left: 2px solid var(--accent); padding-left: 14px;
     font-size: 14.5px; line-height: 1.6;
@@ -97,8 +98,6 @@
   .msg.answer.loading { color: var(--text-muted); font-style: italic; border-left-color: var(--border); }
   .msg.answer.error { color: var(--error); border-left-color: var(--error); }
 
-  /* Markdown elements now render inside .msg.answer — keep them visually
-     consistent with the rest of the chat instead of default browser sizing. */
   .msg.answer h1, .msg.answer h2, .msg.answer h3 {
     font-family: 'Inter', system-ui, sans-serif;
     font-size: 14.5px;
@@ -183,6 +182,7 @@
   </label>
   <button class="action" id="upload-btn" onclick="uploadPdf()">Upload</button>
 </div>
+<p class="upload-hint">Please upload a small PDF (max 3 MB, 30 pages). This is a free-tier server with limited memory.</p>
 <div id="upload-status" class="doc-status"><span class="dot"></span><span class="status-text">No document uploaded yet.</span></div>
 
 <div id="chat-log"></div>
@@ -201,6 +201,7 @@
 </div>
 
 <script>
+const MAX_FILE_MB = 3;
 let documentReady = false;
 
 const dropzone = document.getElementById('dropzone');
@@ -240,7 +241,29 @@ dropzone.addEventListener('drop', (e) => {
 
 function setStatus(el, text, cls) {
   el.className = `doc-status ${cls}`.trim();
-  el.innerHTML = `<span class="dot"></span><span class="status-text">${text}</span>`;
+  el.innerHTML = `<span class="dot"></span><span class="status-text"></span>`;
+  el.querySelector('.status-text').textContent = text;
+}
+
+// Safely parse a server response. If the server crashed or was killed for
+// exceeding memory, the proxy returns an HTML page instead of JSON — turn
+// that into a readable error instead of "Unexpected token '<'".
+async function parseResponse(response) {
+  const text = await response.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch (_) {}
+
+  if (!response.ok || !data) {
+    let message = data && data.error;
+    if (!message) {
+      message = "The server ran out of memory or restarted. Please re-upload a smaller PDF (under "
+        + MAX_FILE_MB + " MB) and try again.";
+    }
+    const err = new Error(message);
+    err.status = response.status;
+    throw err;
+  }
+  return data;
 }
 
 async function uploadPdf() {
@@ -253,20 +276,27 @@ async function uploadPdf() {
     return;
   }
 
+  const file = fileInput.files[0];
+  if (file.size > MAX_FILE_MB * 1024 * 1024) {
+    documentReady = false;
+    setStatus(status, `File is too large. Please choose a PDF under ${MAX_FILE_MB} MB.`, "error");
+    return;
+  }
+
   const formData = new FormData();
-  formData.append('pdf', fileInput.files[0]);
+  formData.append('pdf', file);
 
   btn.disabled = true;
   setStatus(status, "Processing PDF… this may take a moment.", "");
 
   try {
     const response = await fetch('/upload', { method: 'POST', body: formData });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || "Upload failed");
+    await parseResponse(response);
 
     documentReady = true;
     setStatus(status, "Ready — ask away below.", "ready");
   } catch (err) {
+    documentReady = false;
     setStatus(status, err.message, "error");
   } finally {
     btn.disabled = false;
@@ -282,9 +312,8 @@ function iconThumb(direction) {
 }
 
 // Markdown is rendered ONLY for completed assistant answers — not for the
-// user's own typed question (nothing to render there), and not for the
-// transient "loading"/"error" states (those are our own plain-text UI
-// strings, not LLM output).
+// user's own typed question, and not for the transient "loading"/"error"
+// states (those are our own plain-text UI strings, not LLM output).
 function appendMessage(role, text, extraClass = "") {
   const log = document.getElementById('chat-log');
   const row = document.createElement('div');
@@ -329,10 +358,12 @@ function attachFeedback(answerRow, question, answerTextRef, provider) {
   upBtn.onclick = async () => {
     lockButtons('up');
     note.textContent = "Thanks for the feedback.";
-    await fetch('/feedback', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question, answer: answerTextRef.text, rating: 'up' })
-    });
+    try {
+      await fetch('/feedback', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question, answer: answerTextRef.text, rating: 'up' })
+      });
+    } catch (_) { /* feedback is best-effort */ }
   };
 
   downBtn.onclick = () => {
@@ -358,18 +389,18 @@ function attachFeedback(answerRow, question, answerTextRef, provider) {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ question, answer: answerTextRef.text, rating: 'down', comment })
         });
-        const result = await response.json();
+        const text = await response.text();
+        let result = null;
+        try { result = JSON.parse(text); } catch (_) {}
 
-        if (result.regenerated && result.answer) {
+        if (result && result.regenerated && result.answer) {
           answerTextRef.text = result.answer;
-          // Re-render as Markdown, same as the initial answer — this is
-          // still LLM output, just a regenerated version of it.
           answerRow.querySelector('.msg.answer').innerHTML = marked.parse(result.answer);
           note.textContent = "Answer updated based on your feedback.";
         } else {
           note.textContent = "Feedback logged. Couldn't regenerate right now.";
         }
-      } catch {
+      } catch (_) {
         note.textContent = "Feedback logged, but regeneration failed.";
       }
     }
@@ -400,8 +431,7 @@ async function askQuestion() {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ question })
     });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || "Something went wrong");
+    const result = await parseResponse(response);
 
     loadingDiv.className = "msg answer";
     loadingDiv.innerHTML = marked.parse(result.answer);
@@ -409,8 +439,18 @@ async function askQuestion() {
     const answerTextRef = { text: result.answer };
     attachFeedback(answerRow, question, answerTextRef, result.provider);
   } catch (err) {
+    let message = err.message;
+
+    // Server restarted and forgot the document (in-memory sessions are lost).
+    if (message.includes("No document uploaded")) {
+      documentReady = false;
+      message = "Your document was cleared because the server restarted. Please re-upload it.";
+      setStatus(document.getElementById('upload-status'),
+        "Server restarted — please upload your document again.", "error");
+    }
+
     loadingDiv.className = "msg answer error";
-    loadingDiv.textContent = err.message;
+    loadingDiv.textContent = message;
   } finally {
     btn.disabled = false;
   }
