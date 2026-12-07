@@ -11,13 +11,14 @@ MAX_RETRIEVAL_ATTEMPTS = 2   # 1 initial + 1 retry — caps the loop, avoids run
 
 class RAGState(TypedDict):
     question: str
-    current_query: str                 
+    current_query: str
     history: List[Tuple[str, str]]
     is_broad: Optional[bool]
+    is_relevant: Optional[bool]        
     context_chunks: Optional[List[Dict]]
     answer: Optional[str]
     provider: Optional[str]
-    retrieval_attempts: int            
+    retrieval_attempts: int
 
 
 def build_rag_graph(vector_db):
@@ -42,7 +43,7 @@ def build_rag_graph(vector_db):
         relevant = is_relevant(state["question"], state["context_chunks"])
         return {"is_relevant": relevant}
 
-    def reformulate_query(state: RAGState) -> dict:  # Simple, cheap reformulation — no LLM call
+    def reformulate_query(state: RAGState) -> dict:  
         return {"current_query": state["question"]}
 
     def generate(state: RAGState) -> dict:
@@ -57,7 +58,7 @@ def build_rag_graph(vector_db):
         return "retrieve_broad" if state["is_broad"] else "retrieve_narrow"
 
     def route_after_relevance(state: RAGState) -> str:
-        if state["is_relevant"]:
+        if state.get("is_relevant"):
             return "generate"
         if state["retrieval_attempts"] >= MAX_RETRIEVAL_ATTEMPTS:
             return "generate"
@@ -84,7 +85,7 @@ def build_rag_graph(vector_db):
         route_after_relevance,
         {"generate": "generate", "reformulate_query": "reformulate_query"},
     )
-    graph.add_edge("reformulate_query", "retrieve_narrow") 
+    graph.add_edge("reformulate_query", "retrieve_narrow")
 
     graph.add_edge("retrieve_broad", "generate")   # broad path skips relevance check entirely
     graph.add_edge("generate", END)
